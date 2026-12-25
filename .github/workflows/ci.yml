@@ -1,7 +1,10 @@
 name: CI
 
-# Lint and the race-enabled tests, with and without the dev build tag, and the OS account
-# tests as root. Linux only.
+# Lint and the race-enabled tests, with and without the dev build tag, the OS account tests as
+# root, and the packages installed from a throwaway repository. Linux only.
+#
+# Each job keeps its own Go cache, saved by every main commit. The runner's go downloads the
+# exact toolchain go.mod names (GOTOOLCHAIN) into the module cache, so it's cached too.
 on:
   push:
     branches: [main]
@@ -22,17 +25,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          go-version-file: go.mod
-      - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          [ -z "$unformatted" ] || { echo "not gofmt-ed:"; echo "$unformatted"; exit 1; }
-      - run: go vet ./... && go vet -tags dev ./...
-      - run: |
-          go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 ./...
-          go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 -tags dev ./...
+          path: |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+            ~/go/pkg/mod
+          key: go-lint-v1-${{ github.sha }}
+          restore-keys: go-lint-v1-
+      - run: echo "GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod)" >>"$GITHUB_ENV"
+      - parallel:
+          - name: gofmt
+            run: |
+              unformatted=$("$(go env GOROOT)/bin/gofmt" -l .)
+              [ -z "$unformatted" ] || { echo "not gofmt-ed:"; echo "$unformatted"; exit 1; }
+          - run: go vet ./... && go vet -tags dev ./...
+          - run: |
+              go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 ./...
+              go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 -tags dev ./...
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+            ~/go/pkg/mod
+          key: go-lint-v1-${{ github.sha }}
 
   test:
     name: Tests
@@ -41,18 +59,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          go-version-file: go.mod
-      - run: go test -race ./...
-      - run: go test -race -tags dev ./...
-      - name: account tests, as root
-        # They create, expire and delete real accounts, so only on a disposable runner.
-        run: |
-          go test -race -c -o "$RUNNER_TEMP/accounts.test" ./internal/accounts
-          sudo EZGH_AGENT_ROOT_TESTS=1 "$RUNNER_TEMP/accounts.test" -test.v -test.count=1
-          go test -race -c -o "$RUNNER_TEMP/session.test" ./internal/session
-          sudo EZGH_AGENT_ROOT_TESTS=1 "$RUNNER_TEMP/session.test" -test.v -test.count=1 -test.run 'Root$'
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-test-v1-${{ github.sha }}
+          restore-keys: go-test-v1-
+      - run: echo "GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod)" >>"$GITHUB_ENV"
+      # -count=1: the tests run shells and other host programs, which Go's test cache can't see.
+      - run: go test -race -count=1 ./...
+      - parallel:
+          - run: go test -race -count=1 -tags dev ./...
+          - name: account tests, as root
+            # They create, expire and delete real accounts, so only on a disposable runner. A new
+            # account gets a copy of /etc/skel, where the runner image also keeps its toolchains:
+            # leave what a stock Ubuntu has there.
+            run: |
+              sudo mv /etc/skel /etc/skel.runner
+              sudo install -D -m 0644 -t /etc/skel /etc/skel.runner/.bashrc /etc/skel.runner/.profile
+              go test -race -c -o "$RUNNER_TEMP/accounts.test" ./internal/accounts
+              sudo EZGH_AGENT_ROOT_TESTS=1 "$RUNNER_TEMP/accounts.test" -test.v -test.count=1
+              go test -race -c -o "$RUNNER_TEMP/session.test" ./internal/session
+              sudo EZGH_AGENT_ROOT_TESTS=1 "$RUNNER_TEMP/session.test" -test.v -test.count=1 -test.run 'Root$'
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-test-v1-${{ github.sha }}
 
   packages:
     name: Packages
@@ -62,55 +98,65 @@ jobs:
         with:
           fetch-depth: 0 # goreleaser versions from the tags
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          go-version-file: go.mod
-      - run: shellcheck install.sh scripts/*.sh packaging/*.sh
-      - name: install.sh dry run
-        run: |
-          sh install.sh --project 7a1b2c3d-0000-4000-8000-000000000003 --api-key-file /nonexistent --dry-run
-          # The config takes IDs, not names: a prj_ name is refused before anything happens.
-          if sh install.sh --project prj_abc --dry-run 2>err; then echo "a prj_ name was accepted"; exit 1; fi
-          grep -q "a UUID" err
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
-        with:
-          distribution: goreleaser
-          version: "v2.18.3"
-          args: check
-      - run: packaging/postinstall_test.sh
-      - run: scripts/repo_test.sh
-      - name: throwaway signing key, shaped like production's
-        # Generated here and gone with the runner. As in production, a certify-only primary and
-        # a signing subkey, and the keyring holds only the subkey's secret (sec#).
-        run: |
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          install -d -m 0700 "$GNUPGHOME"
-          gpg --batch --passphrase '' --quick-gen-key 'EZGH CI throwaway <ci@example.invalid>' rsa4096 cert 1d
-          primary=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10; exit }')
-          gpg --batch --passphrase '' --quick-add-key "$primary" rsa4096 sign 1d
-          sub=$(gpg --batch --with-colons --list-keys "$primary" | awk -F: '$1 == "sub" { s = 1; next } s && $1 == "fpr" { print $10; exit }')
-          gpg --batch --armor --export-secret-subkeys "$sub!" >"$RUNNER_TEMP/subkey.key"
-          gpgconf --kill all
-          rm -rf "$GNUPGHOME" && install -d -m 0700 "$GNUPGHOME"
-          gpg --batch --import "$RUNNER_TEMP/subkey.key"
-          gpg --batch --list-secret-keys | grep -q '^sec#' || { echo "the primary's secret is still here"; exit 1; }
-          # Another key, which a tampered key file could carry along with the real one.
-          gpg --batch --passphrase '' --quick-gen-key 'Not EZGH <other@example.invalid>' ed25519 sign 1d
-          other=$(gpg --batch --with-colons --list-keys other@example.invalid | awk -F: '$1 == "fpr" { print $10; exit }')
-          {
-            echo "GNUPGHOME=$GNUPGHOME"
-            echo "GPG_KEY_ID=$sub!"
-            echo "PRIMARY_FPR=$primary"
-            echo "OTHER_FPR=$other"
-            echo "RPM_SIGNING_KEY_FILE=$RUNNER_TEMP/subkey.key"
-          } >>"$GITHUB_ENV"
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-packages-v1-${{ github.sha }}
+          restore-keys: go-packages-v1-
+      - run: echo "GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod)" >>"$GITHUB_ENV"
+      # Slow downloads the later steps need.
+      - id: apt
+        background: true
+        run: sudo apt-get update -q && sudo apt-get install -y -q apt-utils createrepo-c
+      - id: images
+        background: true
+        run: docker pull -q ubuntu:24.04 & docker pull -q almalinux:9 && wait $!
+      - parallel:
+          - run: shellcheck install.sh scripts/*.sh packaging/*.sh
+          - name: install.sh dry run
+            run: |
+              sh install.sh --project 7a1b2c3d-0000-4000-8000-000000000003 --api-key-file /nonexistent --dry-run
+              # The config takes IDs, not names: a prj_ name is refused before anything happens.
+              if sh install.sh --project prj_abc --dry-run 2>err; then echo "a prj_ name was accepted"; exit 1; fi
+              grep -q "a UUID" err
+          - run: packaging/postinstall_test.sh
+          - run: scripts/repo_test.sh
+          - name: throwaway signing key, shaped like production's
+            # Generated here and gone with the runner. As in production, a certify-only primary and
+            # a signing subkey, and the keyring holds only the subkey's secret (sec#).
+            run: |
+              export GNUPGHOME="$RUNNER_TEMP/gnupg"
+              install -d -m 0700 "$GNUPGHOME"
+              gpg --batch --passphrase '' --quick-gen-key 'EZGH CI throwaway <ci@example.invalid>' rsa4096 cert 1d
+              primary=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+              gpg --batch --passphrase '' --quick-add-key "$primary" rsa4096 sign 1d
+              sub=$(gpg --batch --with-colons --list-keys "$primary" | awk -F: '$1 == "sub" { s = 1; next } s && $1 == "fpr" { print $10; exit }')
+              gpg --batch --armor --export-secret-subkeys "$sub!" >"$RUNNER_TEMP/subkey.key"
+              gpgconf --kill all
+              rm -rf "$GNUPGHOME" && install -d -m 0700 "$GNUPGHOME"
+              gpg --batch --import "$RUNNER_TEMP/subkey.key"
+              gpg --batch --list-secret-keys | grep -q '^sec#' || { echo "the primary's secret is still here"; exit 1; }
+              # Another key, which a tampered key file could carry along with the real one.
+              gpg --batch --passphrase '' --quick-gen-key 'Not EZGH <other@example.invalid>' ed25519 sign 1d
+              other=$(gpg --batch --with-colons --list-keys other@example.invalid | awk -F: '$1 == "fpr" { print $10; exit }')
+              {
+                echo "GNUPGHOME=$GNUPGHOME"
+                echo "GPG_KEY_ID=$sub!"
+                echo "PRIMARY_FPR=$primary"
+                echo "OTHER_FPR=$other"
+                echo "RPM_SIGNING_KEY_FILE=$RUNNER_TEMP/subkey.key"
+              } >>"$GITHUB_ENV"
+          - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+            with:
+              distribution: goreleaser
+              version: "v2.18.3"
+              install-only: true
+      - run: goreleaser check
       - run: scripts/repo.sh pubkey build
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
-        with:
-          distribution: goreleaser
-          version: "v2.18.3"
-          args: release --snapshot --clean
-      - run: sudo apt-get update -q && sudo apt-get install -y -q apt-utils createrepo-c
+      - run: goreleaser release --snapshot --clean
+      - wait: [apt, images]
       - name: repositories
         run: |
           scripts/repo.sh build dist repo
@@ -124,10 +170,23 @@ jobs:
         run: |
           python3 -m http.server 8000 --bind 127.0.0.1 --directory repo >/dev/null 2>&1 &
           python3 -m http.server 8001 --bind 127.0.0.1 --directory other >/dev/null 2>&1 &
-          run() { # run IMAGE PORT FINGERPRINT SCRIPT
+          logs=$(mktemp -d)
+          declare -A pids
+          run() { # run NAME IMAGE PORT FINGERPRINT SCRIPT, in the background
+            local name=$1
+            shift
             docker run --rm --network host -v "$PWD/repo:/repo:ro" \
               -e EZGH_FLEETS_REPO_URL="http://127.0.0.1:$2" -e EZGH_FLEETS_KEY_FINGERPRINT="$3" \
-              "$1" sh -euxc "$4"
+              "$1" sh -euxc "$4" >"$logs/$name" 2>&1 &
+            pids[$name]=$!
+          }
+          installed() { # installed NAME: it must succeed
+            wait "${pids[$1]}" || { cat "$logs/$1"; echo "$1: failed"; exit 1; }
+          }
+          refused() { # refused NAME REASON: it must fail, for that reason
+            if wait "${pids[$1]}" || ! grep -q "$2" "$logs/$1"; then
+              cat "$logs/$1"; echo "$1: not refused with: $2"; exit 1
+            fi
           }
           check='echo bot_key >/tmp/key
             sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003 --api-key-file /tmp/key
@@ -141,18 +200,24 @@ jobs:
           ubuntu='apt-get update -q && apt-get install -y -q curl'
           other_id=$(printf '%s' "$OTHER_FPR" | tail -c 8 | tr A-F a-f) # rpm names keys by it
           # A key file without the pinned key is refused before anything is installed.
-          if run ubuntu:24.04 8000 0000000000000000000000000000000000000000 "$ubuntu && sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003"; then
-            echo "installed from a repository with the wrong key"; exit 1
-          fi
+          run wrong-key ubuntu:24.04 8000 0000000000000000000000000000000000000000 "$ubuntu && sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003"
           # The pinned key is trusted alone: metadata signed by the other key in the file fails.
-          if run ubuntu:24.04 8001 "$PRIMARY_FPR" "$ubuntu && sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003"; then
-            echo "apt trusted the other key"; exit 1
-          fi
-          if run almalinux:9 8001 "$PRIMARY_FPR" "sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003"; then
-            echo "dnf trusted the other key"; exit 1
-          fi
-          run ubuntu:24.04 8000 "$PRIMARY_FPR" "$ubuntu && $check
+          run apt-other-key ubuntu:24.04 8001 "$PRIMARY_FPR" "$ubuntu && sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003"
+          run dnf-other-key almalinux:9 8001 "$PRIMARY_FPR" "sh /repo/install.sh --project 7a1b2c3d-0000-4000-8000-000000000003"
+          run apt ubuntu:24.04 8000 "$PRIMARY_FPR" "$ubuntu && $check
             test \"\$(gpg --show-keys --with-colons /etc/apt/keyrings/ezgh-packages.gpg | grep -c ^pub)\" = 1"
-          run almalinux:9 8000 "$PRIMARY_FPR" "$check
+          run dnf almalinux:9 8000 "$PRIMARY_FPR" "$check
             if rpm -q gpg-pubkey --qf '%{version}\\n' | grep -qx $other_id; then exit 1; fi
             rpm -K /repo/yum/x86_64/*.rpm | grep -q 'digests signatures OK'"
+          refused wrong-key "has no primary key 0000000000000000000000000000000000000000"
+          refused apt-other-key "NO_PUBKEY"
+          refused dnf-other-key "Bad GPG signature"
+          installed apt
+          installed dnf
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-packages-v1-${{ github.sha }}
